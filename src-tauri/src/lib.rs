@@ -770,19 +770,24 @@ pub fn run() {
             win_key_hook::imp::start_win_key_hook(app.handle().clone());
 
             // Lightweight watchdog:
-            // 1) Auto-hides Island Taskbar every 320ms during fullscreen movies/games (with bottom-edge mouse peek!)
+            // 1) Auto-hides Island Taskbar during fullscreen movies/games (with bottom-edge mouse peek!)
             // 2) Keeps native Windows taskbar hidden while Obsidian Silk Island is active
+            // 3) UIPI fallback: if StartMenuExperienceHost opens (e.g. Win pressed in an elevated app),
+            //    immediately dismiss it and open Aether Spotlight!
             let h_watch = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let fs_hidden = std::sync::atomic::AtomicBool::new(false);
                 let mut tick_count: u32 = 0;
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(320));
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(160));
                 loop {
                     interval.tick().await;
                     tick_count = tick_count.wrapping_add(1);
                     if h_watch.get_webview_window("island").is_some() {
-                        sync_island_fullscreen_state(&h_watch, &fs_hidden);
-                        if tick_count % 5 == 0 {
+                        win_key_hook::imp::check_and_redirect_native_start_menu(&h_watch);
+                        if tick_count % 2 == 0 {
+                            sync_island_fullscreen_state(&h_watch, &fs_hidden);
+                        }
+                        if tick_count % 10 == 0 {
                             ensure_native_taskbar_stays_hidden();
                         }
                     }

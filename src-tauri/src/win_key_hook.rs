@@ -1,30 +1,50 @@
-//! Zero-Flash Deferred Windows Key (VK_LWIN / VK_RWIN) Interceptor using WH_KEYBOARD_LL.
+//! Zero-Flash Deferred Windows Key (VK_LWIN / VK_RWIN) Interceptor using WH_KEYBOARD_LL
+//! + Self-Healing Periodic Re-Hook + UIPI Elevated-Window StartMenuExperienceHost Fallback.
 //!
-//! How it guarantees 0% native Windows 11 Start Menu flicker on Windows 11 24H2 (Build 26200):
-//! 1. On solo Win DOWN: swallow immediately (`LRESULT(1)`). Windows never sees Win go down,
-//!    so StartMenuExperienceHost and Shell_TrayWnd NEVER wake up or steal focus!
-//! 2. On solo Win UP (no companion key pressed): swallow (`LRESULT(1)`) and toggle Obsidian Silk Start.
-//! 3. On Win + <Other Key> (Win+D, Win+E, Win+Shift+S, Win+Tab, Win+Arrows, Win+V, etc.):
-//!    atomically inject [Win DOWN, <Other Key> DOWN] via SendInput and pass subsequent keys + Win UP
-//!    through natively so 100% of Windows shortcuts continue working seamlessly.
-//! 4. Special fast-path for Win + L: invokes native LockWorkStation cleanly.
+//! Guarantees native Windows 11 Start Menu NEVER hijacks solo Win key presses:
+//! 1. Lock-free `mpsc` dispatch: `ll_keyboard_proc` NEVER calls Tokio/Tauri or `SendInput`
+//!    synchronously, returning in <0.05ms so Windows 11 `LowLevelHooksTimeout` (300ms) never
+//!    silently removes our hook.
+//! 2. Fixed stuck-state machine: tracks `LAST_WIN_EVENT_MS` on EVERY Win DOWN/UP and resets
+//!    stale `WIN_FORWARDED` / `COMBO_CONSUMED` whenever a previous combo lost its Win UP
+//!    (e.g. Task View, UAC, Snipping Tool, elevated window switch).
+//! 3. Self-healing 10-second `WM_TIMER` atomic re-hook: installs a fresh `WH_KEYBOARD_LL` hook
+//!    before unhooking the previous one whenever Win isn't held, automatically recovering from
+//!    Sleep/Hibernate/Display Switch and reclaiming top priority over ASUS ArmouryCrateKeyControl
+//!    / AsusHotkey hooks.
+//! 4. UIPI Safety Net (`check_and_redirect_native_start_menu`): when an elevated Administrator
+//!    window has focus (where Windows UIPI blocks Medium-IL keyboard hooks), if native Windows 11
+//!    `StartMenuExperienceHost.exe` opens and takes foreground uncloaked, we immediately dismiss
+//!    it and open Aether Spotlight instead.
 
 #[cfg(windows)]
 pub mod imp {
-    use crate::shell_hud::{log_line, set_lock_curtain_visible, toggle_hud_window_impl};
+    use crate::shell_hud::{
+        is_lock_curtain_visible, log_line, set_lock_curtain_visible, set_spotlight_visible,
+        toggle_spotlight_from_hotkey,
+    };
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Sender};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tauri::AppHandle;
-    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+    use tauri::{AppHandle, Manager};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, IsWindowVisible, KillTimer, SetTimer, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     };
 
     const MASK_EXTRA_INFO: usize = 0xAE74;
@@ -37,7 +57,19 @@ pub mod imp {
     const VK_F4_CODE: u32 = 0x73;
     const LLKHF_EXTENDED_FLAG: u32 = 0x01;
     const LLKHF_ALTDOWN_FLAG: u32 = 0x20;
-    const LLKHF_INJECTED_FLAG: u32 = 0x10;
+    const REHOOK_INTERVAL_MS: u32 = 10_000;
+
+    #[derive(Debug, Clone, Copy)]
+    enum HookAction {
+        ToggleSpotlight,
+        OpenLockCurtain,
+        InjectCombo {
+            win_vk: u16,
+            comp_vk: u16,
+            comp_scan: u16,
+            comp_extended: bool,
+        },
+    }
 
     static WIN_HELD: AtomicBool = AtomicBool::new(false);
     static WIN_FORWARDED: AtomicBool = AtomicBool::new(false);
@@ -45,7 +77,9 @@ pub mod imp {
     static LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static HELD_WIN_VK: AtomicU16 = AtomicU16::new(VK_LWIN_CODE as u16);
     static WIN_DOWN_MS: AtomicU64 = AtomicU64::new(0);
-    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+    static LAST_WIN_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_START_REDIRECT_MS: AtomicU64 = AtomicU64::new(0);
+    static ACTION_TX: OnceLock<Sender<HookAction>> = OnceLock::new();
 
     pub fn set_lock_hook_active(active: bool) {
         LOCK_ACTIVE.store(active, Ordering::SeqCst);
@@ -64,19 +98,32 @@ pub mod imp {
     }
 
     unsafe fn is_any_modifier_down() -> bool {
-        // Ctrl (0x11), Shift (0x10), Alt (0x12)
         (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0
             || (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0
             || (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0
     }
 
-    unsafe fn inject_win_and_companion_down(win_vk: u16, kb: &KBDLLHOOKSTRUCT) {
-        let companion_flags = if (kb.flags.0 & LLKHF_EXTENDED_FLAG) != 0 {
+    unsafe fn is_any_win_physically_down() -> bool {
+        (GetAsyncKeyState(VK_LWIN_CODE as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RWIN_CODE as i32) as u16 & 0x8000) != 0
+    }
+
+    unsafe fn inject_win_and_companion_down(
+        win_vk: u16,
+        comp_vk: u16,
+        comp_scan: u16,
+        comp_extended: bool,
+    ) {
+        let companion_flags = if comp_extended {
             KEYEVENTF_EXTENDEDKEY
         } else {
             KEYBD_EVENT_FLAGS(0)
         };
-        let win_scan = if win_vk == VK_RWIN_CODE as u16 { 0x5C } else { 0x5B };
+        let win_scan = if win_vk == VK_RWIN_CODE as u16 {
+            0x5C
+        } else {
+            0x5B
+        };
 
         let inputs = [
             INPUT {
@@ -95,8 +142,8 @@ pub mod imp {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(kb.vkCode as u16),
-                        wScan: kb.scanCode as u16,
+                        wVk: VIRTUAL_KEY(comp_vk),
+                        wScan: comp_scan,
                         dwFlags: companion_flags,
                         time: 0,
                         dwExtraInfo: MASK_EXTRA_INFO,
@@ -115,8 +162,11 @@ pub mod imp {
         if n_code >= 0 {
             let kb = *(l_param.0 as *const KBDLLHOOKSTRUCT);
 
-            // Never intercept our own injected inputs or other synthetic inputs
-            if kb.dwExtraInfo == MASK_EXTRA_INFO || (kb.flags.0 & LLKHF_INJECTED_FLAG) != 0 {
+            // Never intercept our own tagged SendInput events (0xAE74).
+            // NOTE: We intentionally do NOT blindly skip all LLKHF_INJECTED events because
+            // ASUS ArmouryCrateKeyControl / AsusHotkey / keyboard macro filters may mark
+            // remapped hardware Win presses as injected.
+            if kb.dwExtraInfo == MASK_EXTRA_INFO {
                 return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
             }
 
@@ -124,10 +174,9 @@ pub mod imp {
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             let is_win = kb.vkCode == VK_LWIN_CODE || kb.vkCode == VK_RWIN_CODE;
+            let now = now_ms();
 
-            // While Mẫu 4 Lock Curtain is active, block escape/switch combos (Win, Alt+Tab, Alt+F4, Alt+Esc, Ctrl+Esc, Alt+Space)
-            // while allowing digits/Backspace/Enter/Esc so PIN entry works at 0ms.
-            // (Ctrl+Alt+Del is always handled by Windows kernel.)
+            // While Mẫu 4 Lock Curtain is active, block escape/switch combos
             if LOCK_ACTIVE.load(Ordering::SeqCst) {
                 if is_win {
                     return LRESULT(1);
@@ -149,71 +198,82 @@ pub mod imp {
                 return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
             }
 
-            // Watchdog: if Win key-up was lost (e.g. UAC / Win+L desktop switch), auto-reset cleanly
+            // Watchdog for lost Win UP across UAC / Task View / elevated windows
             if WIN_HELD.load(Ordering::SeqCst) && !is_win {
-                let elapsed = now_ms().saturating_sub(WIN_DOWN_MS.load(Ordering::SeqCst));
-                if elapsed > 4000 {
-                    let l_phys = (GetAsyncKeyState(VK_LWIN_CODE as i32) as u16 & 0x8000) != 0;
-                    let r_phys = (GetAsyncKeyState(VK_RWIN_CODE as i32) as u16 & 0x8000) != 0;
-                    if !l_phys && !r_phys {
-                        WIN_HELD.store(false, Ordering::SeqCst);
-                        WIN_FORWARDED.store(false, Ordering::SeqCst);
-                        COMBO_CONSUMED.store(false, Ordering::SeqCst);
-                    }
+                let elapsed = now.saturating_sub(LAST_WIN_EVENT_MS.load(Ordering::SeqCst));
+                if elapsed > 2000 && !is_any_win_physically_down() {
+                    WIN_HELD.store(false, Ordering::SeqCst);
+                    WIN_FORWARDED.store(false, Ordering::SeqCst);
+                    COMBO_CONSUMED.store(false, Ordering::SeqCst);
                 }
             }
 
             if is_win {
                 if is_down {
-                    if !WIN_HELD.swap(true, Ordering::SeqCst) {
+                    let prev_ev = LAST_WIN_EVENT_MS.swap(now, Ordering::SeqCst);
+                    let gap = now.saturating_sub(prev_ev);
+                    let was_held = WIN_HELD.swap(true, Ordering::SeqCst);
+
+                    // Fresh Win press OR recovered after a lost Win UP (>550ms gap after forwarded/consumed combo):
+                    // ALWAYS reset WIN_FORWARDED=false so solo Win taps are NEVER leaked to Windows Start Menu!
+                    let stale_after_combo = was_held
+                        && gap > 550
+                        && (WIN_FORWARDED.load(Ordering::SeqCst)
+                            || COMBO_CONSUMED.load(Ordering::SeqCst));
+
+                    if !was_held || stale_after_combo {
                         WIN_FORWARDED.store(false, Ordering::SeqCst);
                         COMBO_CONSUMED.store(false, Ordering::SeqCst);
                         HELD_WIN_VK.store(kb.vkCode as u16, Ordering::SeqCst);
-                        WIN_DOWN_MS.store(now_ms(), Ordering::SeqCst);
+                        WIN_DOWN_MS.store(now, Ordering::SeqCst);
                     }
-                    // Swallow initial + auto-repeat Win DOWN until we know whether it's a combo!
+
+                    // Swallow initial + auto-repeat Win DOWN until we know whether it's a combo
                     if !WIN_FORWARDED.load(Ordering::SeqCst) {
                         return LRESULT(1);
                     }
                 } else if is_up {
+                    LAST_WIN_EVENT_MS.store(now, Ordering::SeqCst);
                     let was_held = WIN_HELD.swap(false, Ordering::SeqCst);
                     let was_forwarded = WIN_FORWARDED.swap(false, Ordering::SeqCst);
                     let was_consumed = COMBO_CONSUMED.swap(false, Ordering::SeqCst);
 
                     if was_held && !was_forwarded {
                         // Pure solo Win tap (or Win+L consumed): swallow Win UP completely!
-                        // Windows 11 NEVER saw Win DOWN or Win UP -> 0% Start Menu / Taskbar flicker!
                         if !was_consumed {
-                            if let Some(app) = APP_HANDLE.get() {
-                                let handle = app.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = toggle_hud_window_impl(&handle, "spotlight");
-                                });
+                            if let Some(tx) = ACTION_TX.get() {
+                                let _ = tx.send(HookAction::ToggleSpotlight);
                             }
                         }
                         return LRESULT(1);
                     }
-                    // If was_forwarded == true, pass Win UP through so Windows releases the Win modifier!
                 }
-            } else if is_down && WIN_HELD.load(Ordering::SeqCst) && !WIN_FORWARDED.load(Ordering::SeqCst) {
+            } else if is_down
+                && WIN_HELD.load(Ordering::SeqCst)
+                && !WIN_FORWARDED.load(Ordering::SeqCst)
+            {
                 // First companion key pressed while Win is held!
-                // Unified Win + L -> opens Mẫu 4 OLED Lock Curtain (synced with Alt+L & Start Lock)!
+                // Unified Win + L -> opens Mẫu 4 OLED Lock Curtain
                 if kb.vkCode == VK_L_CODE && !is_any_modifier_down() {
                     COMBO_CONSUMED.store(true, Ordering::SeqCst);
-                    if let Some(app) = APP_HANDLE.get() {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            set_lock_curtain_visible(&handle, true);
-                        });
+                    if let Some(tx) = ACTION_TX.get() {
+                        let _ = tx.send(HookAction::OpenLockCurtain);
                     }
                     return LRESULT(1);
                 }
 
-                // All other Win+combos (Win+D, Win+E, Win+Shift+S, Win+Tab, Win+Arrows, Win+V, Win+1..9):
-                // Atomically inject [Win DOWN, companion key DOWN] so OS sees exact native sequence!
+                // All other Win+combos (Win+D, Win+E, Win+Shift+S, Win+Tab, Win+Arrows, Win+V):
+                // Dispatch [Win DOWN, companion DOWN] cleanly off the hook callback!
                 WIN_FORWARDED.store(true, Ordering::SeqCst);
                 let win_vk = HELD_WIN_VK.load(Ordering::SeqCst);
-                inject_win_and_companion_down(win_vk, &kb);
+                if let Some(tx) = ACTION_TX.get() {
+                    let _ = tx.send(HookAction::InjectCombo {
+                        win_vk,
+                        comp_vk: kb.vkCode as u16,
+                        comp_scan: kb.scanCode as u16,
+                        comp_extended: (kb.flags.0 & LLKHF_EXTENDED_FLAG) != 0,
+                    });
+                }
                 return LRESULT(1);
             }
         }
@@ -221,27 +281,166 @@ pub mod imp {
         CallNextHookEx(HHOOK::default(), n_code, w_param, l_param)
     }
 
-    pub fn start_win_key_hook(app: AppHandle) {
-        let _ = APP_HANDLE.set(app);
-        std::thread::spawn(|| unsafe {
-            match SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(ll_keyboard_proc),
-                HINSTANCE::default(),
-                0,
-            ) {
-                Ok(hook) => {
-                    log_line("WH_KEYBOARD_LL Deferred-LWin Zero-Flash Start replacement hook active");
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).into() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+    /// UIPI / Elevated-Window Fallback:
+    /// When the user presses `Win` while an Administrator window has focus, Windows UIPI blocks
+    /// Medium-IL keyboard hooks and pops up native Windows 11 `StartMenuExperienceHost.exe`.
+    /// This lightweight check detects an uncloaked foreground `StartMenuExperienceHost.exe`,
+    /// dismisses it cleanly, and opens Aether Spotlight instead!
+    pub fn check_and_redirect_native_start_menu(app: &AppHandle) {
+        if is_lock_curtain_visible(app) {
+            return;
+        }
+        // Only redirect while our Island Desktop Shell is active
+        if app.get_webview_window("island").is_none() {
+            return;
+        }
+
+        let now = now_ms();
+        if now.saturating_sub(LAST_START_REDIRECT_MS.load(Ordering::SeqCst)) < 900 {
+            return;
+        }
+
+        let is_native_start = unsafe {
+            let fg: HWND = GetForegroundWindow();
+            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+                false
+            } else {
+                let mut cloaked: u32 = 0;
+                let _ = DwmGetWindowAttribute(
+                    fg,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                if cloaked != 0 {
+                    false
+                } else {
+                    let mut cls_buf = [0u16; 96];
+                    let cls_len = GetClassNameW(fg, &mut cls_buf);
+                    let cls = if cls_len > 0 {
+                        String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+                    } else {
+                        String::new()
+                    };
+                    if cls != "Windows.UI.Core.CoreWindow" {
+                        false
+                    } else {
+                        let mut pid: u32 = 0;
+                        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+                        if pid == 0 {
+                            false
+                        } else if let Ok(hproc) =
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                        {
+                            let mut path_buf = [0u16; 260];
+                            let mut size = path_buf.len() as u32;
+                            let ok = QueryFullProcessImageNameW(
+                                hproc,
+                                PROCESS_NAME_WIN32,
+                                PWSTR(path_buf.as_mut_ptr()),
+                                &mut size,
+                            )
+                            .is_ok();
+                            let _ = CloseHandle(hproc);
+                            if ok && size > 0 {
+                                let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+                                full.to_ascii_lowercase()
+                                    .ends_with("\\startmenuexperiencehost.exe")
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     }
-                    let _ = UnhookWindowsHookEx(hook);
                 }
-                Err(e) => {
-                    log_line(&format!("WH_KEYBOARD_LL failed: {}", e));
+            }
+        };
+
+        if is_native_start {
+            LAST_START_REDIRECT_MS.store(now, Ordering::SeqCst);
+            log_line("UIPI fallback: native StartMenuExperienceHost detected -> redirecting to Aether Spotlight");
+            // Stealing foreground to our Spotlight window cleanly light-dismisses Windows 11 Start Menu
+            // without injecting an async ESC key that could accidentally close Spotlight itself.
+            set_spotlight_visible(app, true);
+        }
+    }
+
+    pub fn start_win_key_hook(app: AppHandle) {
+        let (tx, rx) = mpsc::channel::<HookAction>();
+        let _ = ACTION_TX.set(tx);
+
+        // Dedicated non-blocking worker thread executes Spotlight/Lock/SendInput off the LL hook!
+        let app_worker = app.clone();
+        std::thread::spawn(move || {
+            for action in rx {
+                match action {
+                    HookAction::ToggleSpotlight => {
+                        let h = app_worker.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = toggle_spotlight_from_hotkey(&h);
+                        });
+                    }
+                    HookAction::OpenLockCurtain => {
+                        let h = app_worker.clone();
+                        tauri::async_runtime::spawn(async move {
+                            set_lock_curtain_visible(&h, true);
+                        });
+                    }
+                    HookAction::InjectCombo {
+                        win_vk,
+                        comp_vk,
+                        comp_scan,
+                        comp_extended,
+                    } => unsafe {
+                        inject_win_and_companion_down(win_vk, comp_vk, comp_scan, comp_extended);
+                    },
                 }
+            }
+        });
+
+        // Dedicated Win32 message-pump thread for WH_KEYBOARD_LL + 10s self-healing re-hook timer
+        std::thread::spawn(|| unsafe {
+            let mut active_hook: Option<HHOOK> =
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), HINSTANCE::default(), 0) {
+                    Ok(h) => {
+                        log_line("WH_KEYBOARD_LL Deferred-LWin Zero-Flash Start replacement hook active (self-healing 10s)");
+                        Some(h)
+                    }
+                    Err(e) => {
+                        log_line(&format!("WH_KEYBOARD_LL initial install failed: {}", e));
+                        None
+                    }
+                };
+
+            let timer_id = SetTimer(None, 0, REHOOK_INTERVAL_MS, None);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).into() {
+                if msg.message == WM_TIMER {
+                    // Self-heal & reclaim top of hook chain when Win key is idle
+                    if !WIN_HELD.load(Ordering::SeqCst) && !is_any_win_physically_down() {
+                        if let Ok(fresh_hook) = SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(ll_keyboard_proc),
+                            HINSTANCE::default(),
+                            0,
+                        ) {
+                            if let Some(old) = active_hook.replace(fresh_hook) {
+                                let _ = UnhookWindowsHookEx(old);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if timer_id != 0 {
+                let _ = KillTimer(None, timer_id);
+            }
+            if let Some(h) = active_hook {
+                let _ = UnhookWindowsHookEx(h);
             }
         });
     }
@@ -252,4 +451,5 @@ pub mod imp {
     use tauri::AppHandle;
     pub fn start_win_key_hook(_app: AppHandle) {}
     pub fn set_lock_hook_active(_active: bool) {}
+    pub fn check_and_redirect_native_start_menu(_app: &AppHandle) {}
 }

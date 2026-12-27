@@ -602,6 +602,27 @@ pub fn set_spotlight_visible(app: &AppHandle, show: bool) {
     set_overlay_visible(app, "spotlight", show);
 }
 
+/// Deterministic Spotlight toggle for physical Win key / global hotkeys (bypasses mouse-blur debounce).
+pub fn toggle_spotlight_from_hotkey(app: &AppHandle) -> Result<bool, String> {
+    log_line("toggle_spotlight_from_hotkey");
+    if is_lock_curtain_visible(app) {
+        return Ok(false);
+    }
+    if let Some(existing) = app.get_webview_window("spotlight") {
+        let visible = existing.is_visible().unwrap_or(false);
+        if visible {
+            set_overlay_visible(app, "spotlight", false);
+            return Ok(false);
+        } else {
+            set_overlay_visible(app, "spotlight", true);
+            return Ok(true);
+        }
+    }
+    let _ = ensure_hud_window(app, "spotlight", false)?;
+    set_overlay_visible(app, "spotlight", true);
+    Ok(true)
+}
+
 pub fn is_lock_curtain_visible(app: &AppHandle) -> bool {
     app.get_webview_window("lock_curtain")
         .and_then(|w| w.is_visible().ok())
