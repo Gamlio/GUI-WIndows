@@ -1,0 +1,133 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --silk-bg: rgba(13, 15, 20, 0.78);
+  --silk-sidebar: rgba(9, 10, 14, 0.56);
+  --silk-sheet: rgba(255, 255, 255, 0.028);
+  --silk-border: rgba(255, 255, 255, 0.08);
+  --silk-border-top: rgba(255, 255, 255, 0.16);
+  --silk-accent: #8ab4f8;
+  --silk-gold: #e2c285;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent !important;
+  color: #f4f4f6;
+  font-family: "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI",
+    system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+}
+
+.silk-shell {
+  background: var(--silk-bg);
+  border: 1px solid var(--silk-border);
+  border-top-color: var(--silk-border-top);
+}
+
+.silk-shell.solid-mode {
+  background: radial-gradient(
+      ellipse 80% 60% at 15% 15%,
+      rgba(30, 41, 66, 0.55),
+      transparent 65%
+    ),
+    radial-gradient(
+      ellipse 60% 50% at 88% 85%,
+      rgba(226, 194, 133, 0.1),
+      transparent 60%
+    ),
+    #0a0b0f;
+}
+
+.silk-sheet {
+  background: var(--silk-sheet);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-top-color: rgba(255, 255, 255, 0.12);
+}
+
+/* Never use -webkit-app-region: drag on Windows WebView2; Tauri uses data-tauri-drag-region instead */
+.drag-region {
+  cursor: default;
+}
+
+.no-drag {
+  cursor: auto;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Whisper-thin Obsidian Silk scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 180, 248, 0.38);
+}
+
+@keyframes silk-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes silk-breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 65px rgba(226, 194, 133, 0.12), 0 0 110px rgba(138, 180, 248, 0.08),
+      inset 0 0 42px rgba(226, 194, 133, 0.05);
+  }
+  50% {
+    box-shadow: 0 0 95px rgba(226, 194, 133, 0.2), 0 0 140px rgba(138, 180, 248, 0.13),
+      inset 0 0 62px rgba(226, 194, 133, 0.09);
+  }
+}
+
+@keyframes silk-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20%,
+  60% {
+    transform: translateX(-8px);
+  }
+  40%,
+  80% {
+    transform: translateX(8px);
+  }
+}
+
+.animate-silk-orbit {
+  animation: silk-orbit 90s linear infinite;
+}
+
+.animate-silk-breathe {
+  animation: silk-breathe 6s ease-in-out infinite;
+}
+
+.animate-silk-shake {
+  animation: silk-shake 0.36s ease-in-out;
+}
