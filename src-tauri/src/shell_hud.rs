@@ -781,12 +781,17 @@ pub fn quick_file_search_sync(query: String) -> Vec<crate::fs_engine::SearchHit>
     hits
 }
 
-/// Reliably brings a window to the Windows 11 foreground even from background hotkeys or toolbars.
+/// Reliably brings a window to the Windows 11 foreground even from background hotkeys,
+/// toolbars, or when dismissing Windows 11 StartMenuExperienceHost / SearchHost.
 #[cfg(windows)]
 pub fn force_foreground_win(window: &WebviewWindow) {
     use std::ffi::c_void;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
         IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
@@ -802,8 +807,16 @@ pub fn force_foreground_win(window: &WebviewWindow) {
             } else {
                 0
             };
+            let win_tid = GetWindowThreadProcessId(hwnd, None);
             let cur_tid = GetCurrentThreadId();
-            let attached = fg_tid != 0 && fg_tid != cur_tid
+
+            let att_win = fg_tid != 0
+                && win_tid != 0
+                && win_tid != fg_tid
+                && AttachThreadInput(win_tid, fg_tid, true).as_bool();
+            let att_cur = fg_tid != 0
+                && cur_tid != fg_tid
+                && cur_tid != win_tid
                 && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
 
             if IsIconic(hwnd).as_bool() {
@@ -814,8 +827,45 @@ pub fn force_foreground_win(window: &WebviewWindow) {
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
 
-            if attached {
+            // If Windows 11 Foreground Lock still held focus (e.g. SearchHost/StartMenu or another app),
+            // pulse a masked Alt (VK_MENU, dwExtraInfo=0xAE74) to unlock SetForegroundWindow cleanly.
+            if GetForegroundWindow() != hwnd {
+                let alt_pulse = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0x12), // VK_MENU
+                                wScan: 0x38,
+                                dwFlags: KEYEVENTF_EXTENDEDKEY,
+                                time: 0,
+                                dwExtraInfo: 0xAE74,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0x12),
+                                wScan: 0x38,
+                                dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0xAE74,
+                            },
+                        },
+                    },
+                ];
+                let _ = SendInput(&alt_pulse, std::mem::size_of::<INPUT>() as i32);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+
+            if att_cur {
                 let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+            if att_win {
+                let _ = AttachThreadInput(win_tid, fg_tid, false);
             }
         }
     }

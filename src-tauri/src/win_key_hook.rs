@@ -78,6 +78,7 @@ pub mod imp {
     static HELD_WIN_VK: AtomicU16 = AtomicU16::new(VK_LWIN_CODE as u16);
     static WIN_DOWN_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_COMBO_FORWARD_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_START_REDIRECT_MS: AtomicU64 = AtomicU64::new(0);
     static ACTION_TX: OnceLock<Sender<HookAction>> = OnceLock::new();
 
@@ -265,6 +266,7 @@ pub mod imp {
                 // All other Win+combos (Win+D, Win+E, Win+Shift+S, Win+Tab, Win+Arrows, Win+V):
                 // Dispatch [Win DOWN, companion DOWN] cleanly off the hook callback!
                 WIN_FORWARDED.store(true, Ordering::SeqCst);
+                LAST_COMBO_FORWARD_MS.store(now, Ordering::SeqCst);
                 let win_vk = HELD_WIN_VK.load(Ordering::SeqCst);
                 if let Some(tx) = ACTION_TX.get() {
                     let _ = tx.send(HookAction::InjectCombo {
@@ -297,6 +299,10 @@ pub mod imp {
 
         let now = now_ms();
         if now.saturating_sub(LAST_START_REDIRECT_MS.load(Ordering::SeqCst)) < 900 {
+            return;
+        }
+        // Respect intentional Win+<Key> combos (such as Win+S Windows Search) for 1.8s
+        if now.saturating_sub(LAST_COMBO_FORWARD_MS.load(Ordering::SeqCst)) < 1800 {
             return;
         }
 
@@ -344,8 +350,9 @@ pub mod imp {
                             let _ = CloseHandle(hproc);
                             if ok && size > 0 {
                                 let full = String::from_utf16_lossy(&path_buf[..size as usize]);
-                                full.to_ascii_lowercase()
-                                    .ends_with("\\startmenuexperiencehost.exe")
+                                let lower = full.to_ascii_lowercase();
+                                lower.ends_with("\\startmenuexperiencehost.exe")
+                                    || lower.ends_with("\\searchhost.exe")
                             } else {
                                 false
                             }
@@ -359,10 +366,11 @@ pub mod imp {
 
         if is_native_start {
             LAST_START_REDIRECT_MS.store(now, Ordering::SeqCst);
-            log_line("UIPI fallback: native StartMenuExperienceHost detected -> redirecting to Aether Spotlight");
-            // Stealing foreground to our Spotlight window cleanly light-dismisses Windows 11 Start Menu
-            // without injecting an async ESC key that could accidentally close Spotlight itself.
-            set_spotlight_visible(app, true);
+            log_line("UIPI fallback: native Start/SearchHost detected -> redirecting to Aether Spotlight");
+            let app_ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                set_spotlight_visible(&app_ui, true);
+            });
         }
     }
 
@@ -377,13 +385,13 @@ pub mod imp {
                 match action {
                     HookAction::ToggleSpotlight => {
                         let h = app_worker.clone();
-                        tauri::async_runtime::spawn(async move {
+                        let _ = app_worker.run_on_main_thread(move || {
                             let _ = toggle_spotlight_from_hotkey(&h);
                         });
                     }
                     HookAction::OpenLockCurtain => {
                         let h = app_worker.clone();
-                        tauri::async_runtime::spawn(async move {
+                        let _ = app_worker.run_on_main_thread(move || {
                             set_lock_curtain_visible(&h, true);
                         });
                     }
