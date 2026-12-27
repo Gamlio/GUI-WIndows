@@ -38,7 +38,7 @@ pub mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, VIRTUAL_KEY,
+        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
@@ -80,6 +80,7 @@ pub mod imp {
     static LAST_WIN_EVENT_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_COMBO_FORWARD_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_START_REDIRECT_MS: AtomicU64 = AtomicU64::new(0);
+    static WAS_NATIVE_START_FG: AtomicBool = AtomicBool::new(false);
     static ACTION_TX: OnceLock<Sender<HookAction>> = OnceLock::new();
 
     pub fn set_lock_hook_active(active: bool) {
@@ -364,12 +365,50 @@ pub mod imp {
             }
         };
 
-        if is_native_start {
+        let was_native = WAS_NATIVE_START_FG.swap(is_native_start, Ordering::SeqCst);
+
+        // Rising-edge only: never loop if SearchHost/StartMenu stays open
+        if is_native_start && !was_native {
             LAST_START_REDIRECT_MS.store(now, Ordering::SeqCst);
-            log_line("UIPI fallback: native Start/SearchHost detected -> redirecting to Aether Spotlight");
-            let app_ui = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                set_spotlight_visible(&app_ui, true);
+            log_line("UIPI fallback: native Start/SearchHost detected -> dismissing & opening Aether Spotlight");
+            let app_bg = app.clone();
+            tauri::async_runtime::spawn(async move {
+                // 1. Dismiss native SearchHost / StartMenuExperienceHost cleanly with masked ESC
+                unsafe {
+                    let esc = [
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(VK_ESCAPE_CODE as u16),
+                                    wScan: 0x01,
+                                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                                    time: 0,
+                                    dwExtraInfo: MASK_EXTRA_INFO,
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(VK_ESCAPE_CODE as u16),
+                                    wScan: 0x01,
+                                    dwFlags: KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: MASK_EXTRA_INFO,
+                                },
+                            },
+                        },
+                    ];
+                    let _ = SendInput(&esc, std::mem::size_of::<INPUT>() as i32);
+                }
+                // 2. Wait 95ms so Windows finishes dismissing SearchHost before focusing Spotlight
+                tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+                let app_ui = app_bg.clone();
+                let _ = app_bg.run_on_main_thread(move || {
+                    set_spotlight_visible(&app_ui, true);
+                });
             });
         }
     }
