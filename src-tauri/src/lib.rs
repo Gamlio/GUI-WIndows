@@ -47,12 +47,13 @@ use fs_engine::{
 use shell_hud::{
     activate_window_win, apply_backdrop_mode, apply_silk_wallpaper_win, collapse_island_manual,
     ensure_native_taskbar_stays_hidden, focus_main_and_switch, get_active_window_title,
-    get_hud_status_impl, hide_perf_bento, hide_quick_flyout, hide_tray_overflow,
-    is_lock_curtain_visible, launch_target_sync, list_installed_apps_sync, list_open_windows_win,
-    log_line, mark_as_tool_window, open_quick_flyout, quick_file_search_sync, set_autostart_win,
-    set_lock_curtain_visible, set_native_taskbar_hidden, set_obsidian_desktop_bundle,
-    set_spotlight_visible, set_z_order_win, sync_island_fullscreen_state,
-    system_power_action_win, toggle_hud_window_impl, toggle_perf_bento, toggle_tray_overflow,
+    get_hud_status_impl, hide_calendar_flyout, hide_perf_bento, hide_quick_flyout,
+    hide_tray_overflow, is_lock_curtain_visible, launch_target_sync, list_installed_apps_sync,
+    list_open_windows_win, log_line, mark_as_tool_window, open_quick_flyout, quick_file_search_sync,
+    set_autostart_win, set_lock_curtain_visible, set_native_taskbar_hidden,
+    set_obsidian_desktop_bundle, set_spotlight_visible, set_z_order_win,
+    sync_island_fullscreen_state, system_power_action_win, toggle_calendar_flyout,
+    toggle_hud_window_impl, toggle_perf_bento, toggle_tray_overflow,
     BackdropState, HudStatus, InstalledApp, OpenWindowItem,
 };
 use std::sync::atomic::Ordering;
@@ -612,6 +613,16 @@ async fn cmd_hide_tray_overflow(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn cmd_toggle_calendar_flyout(app: AppHandle) -> Result<bool, String> {
+    toggle_calendar_flyout(&app)
+}
+
+#[tauri::command]
+async fn cmd_hide_calendar_flyout(app: AppHandle) {
+    hide_calendar_flyout(&app);
+}
+
+#[tauri::command]
 async fn cmd_collapse_island(app: AppHandle) {
     collapse_island_manual(&app);
 }
@@ -1008,6 +1019,8 @@ pub fn run() {
             cmd_open_native_tray,
             cmd_toggle_tray_overflow,
             cmd_hide_tray_overflow,
+            cmd_toggle_calendar_flyout,
+            cmd_hide_calendar_flyout,
             cmd_collapse_island,
             cmd_quick_file_search,
             cmd_set_backdrop,

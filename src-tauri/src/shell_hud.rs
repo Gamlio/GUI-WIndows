@@ -252,7 +252,7 @@ pub fn collapse_island_manual(app: &AppHandle) {
     if let Ok(mut g) = lock.lock() {
         *g = Some(std::time::Instant::now());
     }
-    for m in ["tray_overflow", "quick_flyout", "perf_bento"] {
+    for m in ["tray_overflow", "quick_flyout", "calendar_flyout", "perf_bento"] {
         if let Some(mw) = app.get_webview_window(m) {
             let _ = mw.hide();
         }
@@ -282,7 +282,13 @@ pub fn sync_island_fullscreen_state(app: &AppHandle, hidden_by_fs: &std::sync::a
         return;
     };
 
-    let overlay_open = ["spotlight", "tray_overflow", "quick_flyout", "perf_bento"]
+    let overlay_open = [
+        "spotlight",
+        "tray_overflow",
+        "quick_flyout",
+        "calendar_flyout",
+        "perf_bento",
+    ]
         .iter()
         .any(|lbl| {
             app.get_webview_window(lbl)
@@ -417,7 +423,7 @@ pub fn open_quick_flyout(app: &AppHandle, tab: &str) -> Result<bool, String> {
         }
 
         // Hide center modals cleanly if open
-        for m in ["spotlight", "tray_overflow", "perf_bento"] {
+        for m in ["spotlight", "tray_overflow", "calendar_flyout", "perf_bento"] {
             if let Some(mw) = app.get_webview_window(m) {
                 let _ = mw.hide();
             }
@@ -458,7 +464,7 @@ pub fn toggle_perf_bento(app: &AppHandle) -> Result<bool, String> {
         if blurred_recently("perf_bento", 240) {
             return Ok(false);
         }
-        for m in ["spotlight", "tray_overflow", "quick_flyout"] {
+        for m in ["spotlight", "tray_overflow", "quick_flyout", "calendar_flyout"] {
             if let Some(mw) = app.get_webview_window(m) {
                 let _ = mw.hide();
             }
@@ -497,7 +503,7 @@ pub fn toggle_tray_overflow(app: &AppHandle) -> Result<bool, String> {
         if blurred_recently("tray_overflow", 240) {
             return Ok(false);
         }
-        for m in ["spotlight", "quick_flyout", "perf_bento"] {
+        for m in ["spotlight", "quick_flyout", "calendar_flyout", "perf_bento"] {
             if let Some(mw) = app.get_webview_window(m) {
                 let _ = mw.hide();
             }
@@ -520,13 +526,52 @@ pub fn hide_tray_overflow(app: &AppHandle) {
     }
 }
 
+pub fn toggle_calendar_flyout(app: &AppHandle) -> Result<bool, String> {
+    if is_lock_curtain_visible(app) {
+        return Ok(false);
+    }
+    if app.get_webview_window("calendar_flyout").is_none() {
+        let _ = ensure_hud_window(app, "calendar_flyout", false)?;
+    }
+    if let Some(win) = app.get_webview_window("calendar_flyout") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            let _ = win.hide();
+            return Ok(false);
+        }
+        if blurred_recently("calendar_flyout", 240) {
+            return Ok(false);
+        }
+        for m in ["spotlight", "tray_overflow", "quick_flyout", "perf_bento"] {
+            if let Some(mw) = app.get_webview_window(m) {
+                let _ = mw.hide();
+            }
+        }
+        record_overlay_open("calendar_flyout");
+        let _ = win.show();
+        mark_as_tool_window(&win);
+        set_z_order_win(&win, true);
+        force_foreground_win(&win);
+        let _ = win.emit("calendar_flyout-opened", ());
+        log_line("calendar_flyout opened");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn hide_calendar_flyout(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("calendar_flyout") {
+        let _ = win.hide();
+    }
+}
+
 /// Shows or hides Spotlight Start Menu while cleanly hiding/restoring Desktop Clock!
 pub fn set_overlay_visible(app: &AppHandle, target_label: &str, show: bool) {
     if show {
         if let Some(clk) = app.get_webview_window("desktop_clock") {
             let _ = clk.hide();
         }
-        for other in ["tray_overflow", "quick_flyout", "perf_bento"] {
+        for other in ["tray_overflow", "quick_flyout", "calendar_flyout", "perf_bento"] {
             if other != target_label {
                 if let Some(other_win) = app.get_webview_window(other) {
                     let _ = other_win.hide();
@@ -609,6 +654,7 @@ pub fn set_lock_curtain_visible(app: &AppHandle, show: bool) {
             "spotlight",
             "tray_overflow",
             "quick_flyout",
+            "calendar_flyout",
             "perf_bento",
             "desktop_clock",
             "island",
@@ -1240,6 +1286,7 @@ pub fn ensure_hud_window(app: &AppHandle, kind: &str, auto_show: bool) -> Result
         | "tray_overflow"
         | "lock_curtain"
         | "quick_flyout"
+        | "calendar_flyout"
         | "perf_bento" => kind,
         _ => return Err(format!("HUD window không hợp lệ: {}", kind)),
     };
@@ -1296,6 +1343,15 @@ pub fn ensure_hud_window(app: &AppHandle, kind: &str, auto_show: bool) -> Result
             let y = (screen_h - 66.0 - h - 10.0).max(16.0);
             (w, h, x, y, true, false)
         }
+        "calendar_flyout" => {
+            let island_w = 968.0_f64.min(screen_w - 28.0);
+            let island_right = (screen_w + island_w) / 2.0;
+            let w = 342.0_f64.min(screen_w - 24.0);
+            let h = 422.0_f64.min(screen_h - 100.0);
+            let x = (island_right - w).max(12.0).min(screen_w - w - 12.0);
+            let y = (screen_h - 66.0 - h - 10.0).max(16.0);
+            (w, h, x, y, true, false)
+        }
         "perf_bento" => {
             let w = 936.0_f64.min(screen_w - 32.0);
             let h = 528.0_f64.min(screen_h - 96.0);
@@ -1344,12 +1400,14 @@ pub fn ensure_hud_window(app: &AppHandle, kind: &str, auto_show: bool) -> Result
         label == "spotlight"
             || label == "tray_overflow"
             || label == "quick_flyout"
+            || label == "calendar_flyout"
             || label == "perf_bento",
     );
 
     if label == "spotlight"
         || label == "tray_overflow"
         || label == "quick_flyout"
+        || label == "calendar_flyout"
         || label == "perf_bento"
     {
         let app_for_blur = app.clone();
@@ -1367,6 +1425,8 @@ pub fn ensure_hud_window(app: &AppHandle, kind: &str, auto_show: bool) -> Result
                     record_overlay_blur(&lbl);
                     if lbl == "quick_flyout" {
                         hide_quick_flyout(&app_for_blur);
+                    } else if lbl == "calendar_flyout" {
+                        hide_calendar_flyout(&app_for_blur);
                     } else if lbl == "perf_bento" {
                         hide_perf_bento(&app_for_blur);
                     } else if lbl == "tray_overflow" {
@@ -1401,9 +1461,13 @@ pub fn ensure_hud_window(app: &AppHandle, kind: &str, auto_show: bool) -> Result
 pub fn toggle_hud_window_impl(app: &AppHandle, kind: &str) -> Result<bool, String> {
     log_line(&format!("toggle_hud: {}", kind));
     let label = match kind {
-        "island" | "pill" | "desktop_clock" | "spotlight" | "tray_overflow" | "lock_curtain" => {
-            kind
-        }
+        "island"
+        | "pill"
+        | "desktop_clock"
+        | "spotlight"
+        | "tray_overflow"
+        | "calendar_flyout"
+        | "lock_curtain" => kind,
         _ => return Err(format!("HUD window không hợp lệ: {}", kind)),
     };
 
@@ -1414,6 +1478,10 @@ pub fn toggle_hud_window_impl(app: &AppHandle, kind: &str) -> Result<bool, Strin
 
     if label == "tray_overflow" {
         return toggle_tray_overflow(app);
+    }
+
+    if label == "calendar_flyout" {
+        return toggle_calendar_flyout(app);
     }
 
     // Never pop Spotlight on top of an active Lock Curtain!
@@ -1459,10 +1527,11 @@ pub fn set_obsidian_desktop_bundle(app: &AppHandle, enable: bool) -> Result<bool
         for w in windows {
             let _ = ensure_hud_window(app, w, false);
         }
-        // Pre-warm spotlight, tray_overflow, quick_flyout, perf_bento & lock_curtain hidden for 0ms instant response!
+        // Pre-warm spotlight, tray_overflow, quick_flyout, calendar_flyout, perf_bento & lock_curtain hidden for 0ms instant response!
         let _ = ensure_hud_window(app, "spotlight", false);
         let _ = ensure_hud_window(app, "tray_overflow", false);
         let _ = ensure_hud_window(app, "quick_flyout", false);
+        let _ = ensure_hud_window(app, "calendar_flyout", false);
         let _ = ensure_hud_window(app, "perf_bento", false);
         let _ = ensure_hud_window(app, "lock_curtain", false);
         Ok(true)
@@ -1476,6 +1545,7 @@ pub fn set_obsidian_desktop_bundle(app: &AppHandle, enable: bool) -> Result<bool
             "spotlight",
             "tray_overflow",
             "quick_flyout",
+            "calendar_flyout",
             "perf_bento",
             "lock_curtain",
         ] {

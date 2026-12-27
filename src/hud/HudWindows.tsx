@@ -344,11 +344,12 @@ export function IslandTaskbarWindow() {
             <TrayVolIcon className="w-3.5 h-3.5" />
           </button>
 
-          {/* 2-Line Clock: HH:MM:SS + DD/MM/YYYY */}
+          {/* 2-Line Clock: HH:MM:SS + DD/MM/YYYY — click opens interactive Calendar */}
           <button
             type="button"
-            onClick={() => api.focusMainModule("shell").catch(() => {})}
-            title="Cài đặt Desktop"
+            data-testid="island-clock-btn"
+            onClick={() => api.toggleCalendarFlyout().catch(() => {})}
+            title="Lịch & Thời gian"
             className="px-2 py-0.5 rounded-lg hover:bg-white/[0.08] flex flex-col items-end justify-center leading-none transition-colors"
           >
             <span className="font-mono text-[11.5px] font-semibold text-[#F4F4F6] tabular">

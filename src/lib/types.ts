@@ -10,6 +10,7 @@ export type HudWindowKind =
   | "tray_overflow"
   | "lock_curtain"
   | "quick_flyout"
+  | "calendar_flyout"
   | "perf_bento";
 
 export interface DriveInfo {

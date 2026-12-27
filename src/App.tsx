@@ -18,6 +18,7 @@ import { useEffect, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { DesktopShellModal } from "./components/DesktopShellModal";
 import { TitleBar } from "./components/TitleBar";
+import { CalendarFlyoutWindow } from "./hud/CalendarFlyoutWindow";
 import { LockCurtainWindow } from "./hud/LockCurtainWindow";
 import { PerfBentoWindow } from "./hud/PerfBentoWindow";
 import { QuickFlyoutWindow } from "./hud/QuickFlyoutWindow";
@@ -380,6 +381,7 @@ export default function App() {
   if (kind === "tray_overflow") return <TrayOverflowWindow />;
   if (kind === "lock_curtain") return <LockCurtainWindow />;
   if (kind === "quick_flyout") return <QuickFlyoutWindow />;
+  if (kind === "calendar_flyout") return <CalendarFlyoutWindow />;
   if (kind === "perf_bento") return <PerfBentoWindow />;
   return <MainSuite />;
 }
