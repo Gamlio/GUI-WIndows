@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for Aether main suite and desktop shell",
-  "windows": ["main", "island", "pill", "desktop_clock", "spotlight", "tray_overflow", "lock_curtain", "quick_flyout", "perf_bento"],
+  "windows": ["main", "island", "pill", "desktop_clock", "spotlight", "tray_overflow", "lock_curtain", "quick_flyout", "calendar_flyout", "perf_bento"],
   "permissions": [
     "core:default",
     "core:window:default",
