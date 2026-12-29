@@ -183,6 +183,7 @@ export const api = {
   activateWindow: (hwnd: number) => invoke<void>("cmd_activate_window", { hwnd }),
   systemPower: (action: string) => invoke<void>("cmd_system_power", { action }),
   launchTarget: (target: string) => invoke<void>("cmd_launch_target", { target }),
+  isPerfOnly: () => invoke<boolean>("cmd_is_perf_only"),
   quitApp: () => invoke<void>("cmd_quit_app"),
 };
 

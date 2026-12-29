@@ -74,6 +74,7 @@ function quickIcon(name: string) {
 }
 
 function MainSuite() {
+  const [perfOnly, setPerfOnly] = useState<boolean | null>(null);
   const [activeModule, setActiveModule] = useState<ModuleId>("explorer");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shellModalOpen, setShellModalOpen] = useState(false);
@@ -85,6 +86,17 @@ function MainSuite() {
   const [pendingExplorerPath, setPendingExplorerPath] = useState<string | null>(null);
 
   useEffect(() => {
+    api
+      .isPerfOnly()
+      .then((v) => {
+        setPerfOnly(v);
+        if (v) setActiveModule("perf");
+      })
+      .catch(() => setPerfOnly(false));
+  }, []);
+
+  useEffect(() => {
+    if (perfOnly !== false) return;
     api.getDrives().then(setDrives).catch(() => {});
     api.getQuickAccess().then(setQuickAccess).catch(() => {});
     const pullTel = () => {
@@ -93,9 +105,10 @@ function MainSuite() {
     pullTel();
     const id = setInterval(pullTel, 2200);
     return () => clearInterval(id);
-  }, []);
+  }, [perfOnly]);
 
   useEffect(() => {
+    if (perfOnly !== false) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -116,11 +129,15 @@ function MainSuite() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [perfOnly]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     listen<string>("switch-module", (e) => {
+      if (perfOnly) {
+        setActiveModule("perf");
+        return;
+      }
       const m = e.payload;
       if (m === "explorer" || m === "taskmgr" || m === "disk" || m === "perf") {
         setActiveModule(m);
@@ -131,7 +148,7 @@ function MainSuite() {
       unlisten = fn;
     });
     return () => unlisten?.();
-  }, []);
+  }, [perfOnly]);
 
   const handleChangeBackdrop = async (mode: BackdropMode) => {
     setBackdrop(mode);
@@ -176,6 +193,35 @@ function MainSuite() {
       icon: Zap,
     },
   ];
+
+  if (perfOnly === null) {
+    return (
+      <div
+        style={{ backgroundColor: "rgba(13, 15, 20, 0.88)" }}
+        className="silk-shell w-full h-full rounded-[14px]"
+      />
+    );
+  }
+
+  if (perfOnly) {
+    return (
+      <div
+        style={{
+          backgroundColor: `rgba(13, 15, 20, ${glassOpacity.toFixed(2)})`,
+        }}
+        className="silk-shell w-full h-full flex flex-col overflow-hidden rounded-[14px]"
+      >
+        <TitleBar
+          activeModule="perf"
+          onOpenPalette={() => {}}
+          perfOnly
+        />
+        <main className="flex-1 flex min-h-0 min-w-0 overflow-hidden">
+          <PerformanceView />
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div

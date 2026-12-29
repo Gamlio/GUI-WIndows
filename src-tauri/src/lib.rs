@@ -712,16 +712,54 @@ async fn cmd_launch_target(target: String) -> Result<(), String> {
     launch_target_sync(target)
 }
 
+struct PerfOnlyMode(pub bool);
+
+#[tauri::command]
+fn cmd_is_perf_only(mode: State<'_, PerfOnlyMode>) -> bool {
+    mode.0
+}
+
 #[tauri::command]
 async fn cmd_quit_app(app: AppHandle) {
     set_native_taskbar_hidden(false);
     app.exit(0);
 }
 
+#[cfg(windows)]
+fn try_focus_existing_perf_window() -> bool {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("Aether Hiệu năng")) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let is_startup_mode = std::env::args().any(|a| a == "--startup");
-    log_line(&format!("=== AetherSilk started (startup={}) ===", is_startup_mode));
+    let is_perf_only = std::env::args().any(|a| a == "--perf-only");
+    let is_minimized = std::env::args().any(|a| a == "--minimized");
+    let is_startup_mode = !is_perf_only && std::env::args().any(|a| a == "--startup");
+
+    // Single-instance handoff when clicking "Aether Hiệu năng" shortcut while already running in background
+    #[cfg(windows)]
+    if is_perf_only && !is_minimized && try_focus_existing_perf_window() {
+        return;
+    }
+
+    log_line(&format!(
+        "=== AetherSilk started (startup={}, perf_only={}, minimized={}) ===",
+        is_startup_mode, is_perf_only, is_minimized
+    ));
 
     let tuf_state = TufState::new();
     let tuf_for_setup = tuf_state.clone();
@@ -733,6 +771,7 @@ pub fn run() {
         .manage(ScanCancelState::new())
         .manage(BackdropState::new())
         .manage(LockIdleState::new())
+        .manage(PerfOnlyMode(is_perf_only))
         .manage(tuf_state)
         .setup(move |app| {
             tuf_for_setup.spawn_background_loops();
@@ -743,7 +782,8 @@ pub fn run() {
                 let main_clone = main_win.clone();
                 main_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        let hud_active = app_handle.get_webview_window("island").is_some()
+                        let hud_active = is_perf_only
+                            || app_handle.get_webview_window("island").is_some()
                             || app_handle.get_webview_window("pill").is_some()
                             || app_handle.get_webview_window("desktop_clock").is_some();
                         if hud_active {
@@ -753,7 +793,17 @@ pub fn run() {
                     }
                 });
 
-                if is_startup_mode {
+                if is_perf_only {
+                    set_native_taskbar_hidden(false);
+                    let _ = main_win.set_title("Aether Hiệu năng");
+                    let _ = shell_hud::ensure_hud_window(app.handle(), "perf_bento", false);
+                    if is_minimized {
+                        let _ = main_win.hide();
+                    } else {
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
+                    }
+                } else if is_startup_mode {
                     let _ = main_win.hide();
                     let _ = set_obsidian_desktop_bundle(app.handle(), true);
                     if load_lock_config_sync().show_on_startup {
@@ -766,149 +816,151 @@ pub fn run() {
                 }
             }
 
-            // Start solo Win-key hook so pressing Win replaces default Windows 11 Start Menu!
-            win_key_hook::imp::start_win_key_hook(app.handle().clone());
+            // ONLY activate Win-key replacement, Desktop Shell watchdogs, Lock Curtain & Shell hotkeys
+            // when NOT in Performance-Only mode!
+            if !is_perf_only {
+                // Start solo Win-key hook so pressing Win replaces default Windows 11 Start Menu!
+                win_key_hook::imp::start_win_key_hook(app.handle().clone());
 
-            // Lightweight watchdog:
-            // 1) Auto-hides Island Taskbar during fullscreen movies/games (with bottom-edge mouse peek!)
-            // 2) Keeps native Windows taskbar hidden while Obsidian Silk Island is active
-            // 3) UIPI fallback: if StartMenuExperienceHost opens (e.g. Win pressed in an elevated app),
-            //    immediately dismiss it and open Aether Spotlight!
-            let h_watch = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let fs_hidden = std::sync::atomic::AtomicBool::new(false);
-                let mut tick_count: u32 = 0;
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(160));
-                loop {
-                    interval.tick().await;
-                    tick_count = tick_count.wrapping_add(1);
-                    if h_watch.get_webview_window("island").is_some() {
-                        win_key_hook::imp::check_and_redirect_native_start_menu(&h_watch);
-                        if tick_count % 2 == 0 {
-                            sync_island_fullscreen_state(&h_watch, &fs_hidden);
-                        }
-                        if tick_count % 10 == 0 {
-                            ensure_native_taskbar_stays_hidden();
+                // Lightweight watchdog:
+                // 1) Auto-hides Island Taskbar during fullscreen movies/games (with bottom-edge mouse peek!)
+                // 2) Keeps native Windows taskbar hidden while Obsidian Silk Island is active
+                // 3) UIPI fallback: if StartMenuExperienceHost opens (e.g. Win pressed in an elevated app),
+                //    immediately dismiss it and open Aether Spotlight!
+                let h_watch = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let fs_hidden = std::sync::atomic::AtomicBool::new(false);
+                    let mut tick_count: u32 = 0;
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(160));
+                    loop {
+                        interval.tick().await;
+                        tick_count = tick_count.wrapping_add(1);
+                        if h_watch.get_webview_window("island").is_some() {
+                            win_key_hook::imp::check_and_redirect_native_start_menu(&h_watch);
+                            if tick_count % 2 == 0 {
+                                sync_island_fullscreen_state(&h_watch, &fs_hidden);
+                            }
+                            if tick_count % 10 == 0 {
+                                ensure_native_taskbar_stays_hidden();
+                            }
                         }
                     }
+                });
+
+                // Idle OLED Standby Curtain watcher (checks GetLastInputInfo every 5s with 0 disk I/O)
+                let h_idle = app.handle().clone();
+                let idle_cfg = app.state::<LockIdleState>().0.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                    loop {
+                        interval.tick().await;
+                        let mins = idle_cfg.load(Ordering::SeqCst);
+                        if mins > 0 && !is_lock_curtain_visible(&h_idle) {
+                            let idle_secs = get_system_idle_seconds_win();
+                            if idle_secs >= (mins as u64) * 60 {
+                                set_lock_curtain_visible(&h_idle, true);
+                            }
+                        }
+                    }
+                });
+
+                // Register BOTH Alt+Space AND Ctrl+Shift+Space so Spotlight ALWAYS works even if another app grabs Alt+Space!
+                let h1 = app.handle().clone();
+                match app.global_shortcut().on_shortcut(
+                    Shortcut::new(Some(Modifiers::ALT), Code::Space),
+                    move |_a, _s, ev| {
+                        if ev.state() == ShortcutState::Pressed {
+                            let h = h1.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = toggle_hud_window_impl(&h, "spotlight");
+                            });
+                        }
+                    },
+                ) {
+                    Ok(_) => log_line("Hotkey registered: Alt+Space"),
+                    Err(e) => log_line(&format!("Hotkey Alt+Space busy: {}", e)),
                 }
-            });
 
-            // Idle OLED Standby Curtain watcher (checks GetLastInputInfo every 5s with 0 disk I/O)
-            let h_idle = app.handle().clone();
-            let idle_cfg = app.state::<LockIdleState>().0.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-                loop {
-                    interval.tick().await;
-                    let mins = idle_cfg.load(Ordering::SeqCst);
-                    if mins > 0 && !is_lock_curtain_visible(&h_idle) {
-                        let idle_secs = get_system_idle_seconds_win();
-                        if idle_secs >= (mins as u64) * 60 {
-                            set_lock_curtain_visible(&h_idle, true);
+                let h2 = app.handle().clone();
+                match app.global_shortcut().on_shortcut(
+                    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space),
+                    move |_a, _s, ev| {
+                        if ev.state() == ShortcutState::Pressed {
+                            let h = h2.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = toggle_hud_window_impl(&h, "spotlight");
+                            });
                         }
-                    }
+                    },
+                ) {
+                    Ok(_) => log_line("Hotkey registered: Ctrl+Shift+Space"),
+                    Err(e) => log_line(&format!("Hotkey Ctrl+Shift+Space err: {}", e)),
                 }
-            });
 
-            // Register BOTH Alt+Space AND Ctrl+Shift+Space so Spotlight ALWAYS works even if another app grabs Alt+Space!
-            let h1 = app.handle().clone();
-            match app.global_shortcut().on_shortcut(
-                Shortcut::new(Some(Modifiers::ALT), Code::Space),
-                move |_a, _s, ev| {
-                    if ev.state() == ShortcutState::Pressed {
-                        let h = h1.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = toggle_hud_window_impl(&h, "spotlight");
-                        });
-                    }
-                },
-            ) {
-                Ok(_) => log_line("Hotkey registered: Alt+Space"),
-                Err(e) => log_line(&format!("Hotkey Alt+Space busy: {}", e)),
+                let h_lock = app.handle().clone();
+                let r_l = app.global_shortcut().on_shortcut(
+                    Shortcut::new(Some(Modifiers::ALT), Code::KeyL),
+                    move |_a, _s, ev| {
+                        if ev.state() == ShortcutState::Pressed {
+                            let h = h_lock.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if !is_lock_curtain_visible(&h) {
+                                    set_lock_curtain_visible(&h, true);
+                                }
+                            });
+                        }
+                    },
+                );
+                log_line(&format!("Hotkey Alt+L (OLED Lock Curtain): {:?}", r_l.is_ok()));
+
+                let h_exp = app.handle().clone();
+                let r_e = app.global_shortcut().on_shortcut(
+                    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyE),
+                    move |_a, _s, ev| {
+                        if ev.state() == ShortcutState::Pressed {
+                            let h = h_exp.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if !is_lock_curtain_visible(&h) {
+                                    let _ = focus_main_and_switch(&h, "explorer".into());
+                                }
+                            });
+                        }
+                    },
+                );
+                log_line(&format!("Hotkey Ctrl+Shift+E: {:?}", r_e.is_ok()));
+
+                let h_tm = app.handle().clone();
+                let r_m = app.global_shortcut().on_shortcut(
+                    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM),
+                    move |_a, _s, ev| {
+                        if ev.state() == ShortcutState::Pressed {
+                            let h = h_tm.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if !is_lock_curtain_visible(&h) {
+                                    let _ = focus_main_and_switch(&h, "taskmgr".into());
+                                }
+                            });
+                        }
+                    },
+                );
+                log_line(&format!("Hotkey Ctrl+Shift+M: {:?}", r_m.is_ok()));
+
+                let h_disk = app.handle().clone();
+                let r_d = app.global_shortcut().on_shortcut(
+                    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD),
+                    move |_a, _s, ev| {
+                        if ev.state() == ShortcutState::Pressed {
+                            let h = h_disk.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if !is_lock_curtain_visible(&h) {
+                                    let _ = focus_main_and_switch(&h, "disk".into());
+                                }
+                            });
+                        }
+                    },
+                );
+                log_line(&format!("Hotkey Ctrl+Shift+D: {:?}", r_d.is_ok()));
             }
-
-            let h2 = app.handle().clone();
-            match app.global_shortcut().on_shortcut(
-                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space),
-                move |_a, _s, ev| {
-                    if ev.state() == ShortcutState::Pressed {
-                        let h = h2.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = toggle_hud_window_impl(&h, "spotlight");
-                        });
-                    }
-                },
-            ) {
-                Ok(_) => log_line("Hotkey registered: Ctrl+Shift+Space"),
-                Err(e) => log_line(&format!("Hotkey Ctrl+Shift+Space err: {}", e)),
-            }
-
-            let h_lock = app.handle().clone();
-            let r_l = app.global_shortcut().on_shortcut(
-                Shortcut::new(Some(Modifiers::ALT), Code::KeyL),
-                move |_a, _s, ev| {
-                    if ev.state() == ShortcutState::Pressed {
-                        let h = h_lock.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if !is_lock_curtain_visible(&h) {
-                                set_lock_curtain_visible(&h, true);
-                            }
-                        });
-                    }
-                },
-            );
-            log_line(&format!("Hotkey Alt+L (OLED Lock Curtain): {:?}", r_l.is_ok()));
-
-            // Global shortcuts for quick tools should never punch through an active Lock Curtain!
-
-            let h_exp = app.handle().clone();
-            let r_e = app.global_shortcut().on_shortcut(
-                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyE),
-                move |_a, _s, ev| {
-                    if ev.state() == ShortcutState::Pressed {
-                        let h = h_exp.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if !is_lock_curtain_visible(&h) {
-                                let _ = focus_main_and_switch(&h, "explorer".into());
-                            }
-                        });
-                    }
-                },
-            );
-            log_line(&format!("Hotkey Ctrl+Shift+E: {:?}", r_e.is_ok()));
-
-            let h_tm = app.handle().clone();
-            let r_m = app.global_shortcut().on_shortcut(
-                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM),
-                move |_a, _s, ev| {
-                    if ev.state() == ShortcutState::Pressed {
-                        let h = h_tm.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if !is_lock_curtain_visible(&h) {
-                                let _ = focus_main_and_switch(&h, "taskmgr".into());
-                            }
-                        });
-                    }
-                },
-            );
-            log_line(&format!("Hotkey Ctrl+Shift+M: {:?}", r_m.is_ok()));
-
-            let h_disk = app.handle().clone();
-            let r_d = app.global_shortcut().on_shortcut(
-                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD),
-                move |_a, _s, ev| {
-                    if ev.state() == ShortcutState::Pressed {
-                        let h = h_disk.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if !is_lock_curtain_visible(&h) {
-                                let _ = focus_main_and_switch(&h, "disk".into());
-                            }
-                        });
-                    }
-                },
-            );
-            log_line(&format!("Hotkey Ctrl+Shift+D: {:?}", r_d.is_ok()));
 
             let h_perf = app.handle().clone();
             let r_p = app.global_shortcut().on_shortcut(
@@ -1040,6 +1092,7 @@ pub fn run() {
             cmd_activate_window,
             cmd_system_power,
             cmd_launch_target,
+            cmd_is_perf_only,
             cmd_quit_app,
         ])
         .build(tauri::generate_context!())
